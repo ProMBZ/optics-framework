@@ -338,6 +338,20 @@ class Verifier:
             'Visual': [el for el in elements_list if types[el] == 'Visual'],
         }
 
+    def _process_element_group(
+        self, elements: list, elem_type: str, deadline: float, rule: str, method_name: str, timestamps: list
+    ) -> tuple[bool | None, OpticsError | None]:
+        """Look for one group, preserving visual provider errors and any-rule miss handling."""
+        try:
+            return self._look_for_group(elements, elem_type, deadline, rule, method_name, timestamps), None
+        except OpticsError as error:
+            if elem_type == "Visual" and not _is_miss(error):
+                error._visual_locator_error = True
+                raise
+            if rule != "any" or not _is_miss(error):
+                raise
+            return None, error
+
     def _process_element_groups(self, grouped_elements: dict, timeout: int, rule: str, method_name: str = "assert_presence") -> tuple:
         """Look for each group within one shared deadline; under ``any`` a group's miss lets the next group look."""
         result_parts, timestamps, misses = [], [], []
@@ -346,15 +360,11 @@ class Verifier:
         for elem_type, elem_group in grouped_elements.items():
             if not elem_group:
                 continue
-            try:
-                status = self._look_for_group(elem_group, elem_type, deadline, rule, method_name, timestamps)
-            except OpticsError as e:
-                if elem_type == "Visual" and not _is_miss(e):
-                    e._visual_locator_error = True
-                    raise
-                if rule != "any" or not _is_miss(e):
-                    raise
-                misses.append(e)
+            status, miss = self._process_element_group(
+                elem_group, elem_type, deadline, rule, method_name, timestamps
+            )
+            if miss is not None:
+                misses.append(miss)
                 continue
             result_parts.append(status)
             if rule == "any" and status:
