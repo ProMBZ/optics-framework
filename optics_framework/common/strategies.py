@@ -1080,6 +1080,20 @@ class StrategyManager:
         if not self.sees_screen:
             raise OpticsError(Code.E0501, message=NO_SCREEN_MSG)
 
+    def _remember_locate_error(
+        self, strategy: LocatorStrategy, error: Exception, text_only: bool,
+        last_error: Exception | None, blind: Exception | None,
+    ) -> tuple[Exception | None, Exception | None]:
+        """Keep the most useful strategy error without masking session or visual-provider failures."""
+        raise_if_session_dead(error)
+        if isinstance(strategy, VisualDetectionStrategy):
+            raise error
+        if text_only or not _is_unconfigured_ocr(strategy):
+            last_error = error
+        if _is_blind(error):
+            blind = error
+        return last_error, blind
+
     def locate(self, element: str, aoi_x=None, aoi_y=None, aoi_width=None, aoi_height=None, index: int = 0) -> Generator[LocateResult, None, None]:
         self.require_screen()
         effective_element, text_only = utils.parse_text_only_prefix(element)
@@ -1098,15 +1112,10 @@ class StrategyManager:
                 locate_result = self._try_strategy_locate(
                     strategy, effective_element, element_type, use_aoi, aoi_x, aoi_y, aoi_width, aoi_height, index
                 )
-            except Exception as e:
-                raise_if_session_dead(e)
-                # A visual-provider/configuration failure is not an element-not-found result.
-                if isinstance(strategy, VisualDetectionStrategy):
-                    raise
-                # A missing OCR engine explains nothing when a native lookup also ran.
-                if text_only or not _is_unconfigured_ocr(strategy):
-                    last_error = e
-                blind = e if _is_blind(e) else blind
+            except Exception as error:
+                last_error, blind = self._remember_locate_error(
+                    strategy, error, text_only, last_error, blind
+                )
                 continue
             if locate_result:
                 yielded = True
