@@ -276,6 +276,46 @@ class _HealProviders:
             return None
 
 
+
+def _pull_action_result(
+    results_iter: Any, visual_locator: bool, element: Any, func_name: str
+) -> tuple[Any, Optional[OpticsError], bool]:
+    """Pull one locate result; return a terminal lookup error without hiding visual-provider failures."""
+    try:
+        return next(results_iter), None, False
+    except StopIteration:
+        return None, None, True
+    except OpticsError as error:
+        if visual_locator and error.code != Code.E0201:
+            raise
+        internal_logger.debug(f"Locate generator raised for '{element}' in '{func_name}': {error}")
+        return None, error, True
+
+
+def _press_coordinate_repeats(
+    driver: Any, x: int, y: int, count: int, event_name: Optional[str]
+) -> None:
+    """Repeat a coordinate press without retrying after a partial successful sequence."""
+    completed = 0
+    for _ in range(count):
+        try:
+            driver.press_coordinates(x, y, event_name=event_name)
+        except Exception as error:  # noqa: BLE001 - preserve the first failure, prevent duplicate partial actions
+            if completed and not (
+                isinstance(error, OpticsError) and error.code in (Code.E0405, Code.E0106)
+            ):
+                raise OpticsError(
+                    Code.E0405,
+                    message=(
+                        "A repeated coordinate press failed after earlier presses completed; "
+                        "the action will not be retried."
+                    ),
+                    cause=error,
+                ) from error
+            raise
+        completed += 1
+
+
 class ActionKeyword:
     """
     High-Level API for Action Keywords
@@ -644,20 +684,12 @@ class ActionKeyword:
         act_ran = False
         locate_error: Optional[OpticsError] = None
         unsupported = True
-
-        # Lazy, so a later strategy locates only after this act fails.
         results_iter = iter(results)
+
         while True:
-            try:
-                result = next(results_iter)
-            except StopIteration:
-                break
-            except OpticsError as e:
-                # A visual lookup must not hide provider/configuration failures behind generic self-heal.
-                if visual_locator and e.code != Code.E0201:
-                    raise
-                internal_logger.debug(f"Locate generator raised for '{element}' in '{func_name}': {e}")
-                locate_error = e
+            result, pull_error, finished = _pull_action_result(results_iter, visual_locator, element, func_name)
+            if finished:
+                locate_error = pull_error
                 break
             result_count += 1
             _save_annotated_for_result(result, screenshot_np, self.capture_output_dir, func_name)
@@ -668,16 +700,13 @@ class ActionKeyword:
                 unsupported = unsupported and _unsupported(error)
                 continue
             keyword_outcome.acted(result.strategy)
-            # Success: record as a breadcrumb for any later AI self-heal (capture-then-return;
-            # appending after a bare `return` would be unreachable).
             self._record_successful_step(func_name, element, intent_args, value)
             return ret
         if locate_error is not None and locate_error.code in (Code.E0305, Code.E0106):
             raise locate_error
         if result_count == 0:
             self._popup_before_self_heal()
-            # A visual miss (including an ambiguous match) is a hard failure: the generic
-            # healer may invent percentage coordinates instead of respecting the visual result.
+            # Visual misses must not fall through to a generic healer that can invent coordinates.
             if not visual_locator and self._ai_self_heal(element, func_name, intent_args, screenshot_np, value):
                 return None
             raise _not_located(element, locate_error)
@@ -821,36 +850,10 @@ class ActionKeyword:
             if isinstance(located, tuple):
                 x, y = located
                 internal_logger.info(f"Pressing at coordinates ({x + dx}, {y + dy}) with offset ({dx}, {dy})")
-                completed = 0
-                for _ in range(count):
-                    try:
-                        self.driver.press_coordinates(x + dx, y + dy, event_name=event_name)
-                    except OpticsError as error:
-                        if completed and error.code not in (Code.E0405, Code.E0106):
-                            raise OpticsError(
-                                Code.E0405,
-                                message=(
-                                    "A repeated coordinate press failed after earlier presses completed; "
-                                    "the action will not be retried."
-                                ),
-                                cause=error,
-                            ) from error
-                        raise
-                    except Exception as error:
-                        if completed:
-                            raise OpticsError(
-                                Code.E0405,
-                                message=(
-                                    "A repeated coordinate press failed after earlier presses completed; "
-                                    "the action will not be retried."
-                                ),
-                                cause=error,
-                            ) from error
-                        raise
-                    completed += 1
-            else:
-                internal_logger.info(f"Pressing element '{element}'")
-                self.driver.press_element(located, count, event_name=event_name)
+                _press_coordinate_repeats(self.driver, x + dx, y + dy, count, event_name)
+                return
+            internal_logger.info(f"Pressing element '{element}'")
+            self.driver.press_element(located, count, event_name=event_name)
 
         self._locate_and_act(
             element, "press_element", act, (repeat, offset_x, offset_y),
