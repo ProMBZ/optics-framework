@@ -128,6 +128,20 @@ def _reference_image_bytes(
         ) from exc
 
 
+def _normalized_coordinate(response: dict[str, Any], key: str) -> float:
+    """Read and validate one finite, normalized coordinate from the model response."""
+    value = response.get(key)
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise OpticsError(Code.E0801, message=f"The visual model returned an invalid '{key}' coordinate.")
+    try:
+        coordinate = float(value)
+    except (OverflowError, ValueError) as error:
+        raise OpticsError(Code.E0801, message=f"The visual model returned an invalid '{key}' coordinate.") from error
+    if not math.isfinite(coordinate) or not 0 <= coordinate <= 1:
+        raise OpticsError(Code.E0801, message=f"The visual model returned an out-of-range '{key}' coordinate.")
+    return coordinate
+
+
 def _validated_box(response: dict[str, Any], width: int, height: int) -> tuple[tuple[int, int], tuple[int, int]] | None:
     """Return pixel corners for a valid normalized box; None when the model found no unique target."""
     if type(response.get("found")) is not bool or type(response.get("ambiguous")) is not bool:
@@ -135,29 +149,20 @@ def _validated_box(response: dict[str, Any], width: int, height: int) -> tuple[t
     if not response["found"] or response["ambiguous"]:
         return None
 
-    coordinates: dict[str, float] = {}
-    for key in ("x_min", "y_min", "x_max", "y_max"):
-        value = response.get(key)
-        if isinstance(value, bool) or not isinstance(value, (int, float)):
-            raise OpticsError(Code.E0801, message=f"The visual model returned an invalid '{key}' coordinate.")
-        try:
-            coordinate = float(value)
-        except (OverflowError, ValueError):
-            raise OpticsError(Code.E0801, message=f"The visual model returned an invalid '{key}' coordinate.")
-        if not math.isfinite(coordinate) or not 0 <= coordinate <= 1:
-            raise OpticsError(Code.E0801, message=f"The visual model returned an out-of-range '{key}' coordinate.")
-        coordinates[key] = coordinate
-
-    if coordinates["x_min"] >= coordinates["x_max"] or coordinates["y_min"] >= coordinates["y_max"]:
+    coordinates = {
+        key: _normalized_coordinate(response, key)
+        for key in ("x_min", "y_min", "x_max", "y_max")
+    }
+    x_min, x_max = coordinates["x_min"], coordinates["x_max"]
+    y_min, y_max = coordinates["y_min"], coordinates["y_max"]
+    if x_min >= x_max or y_min >= y_max:
         raise OpticsError(Code.E0801, message="The visual model returned a zero-area or inverted bounding box.")
 
-    x1 = round(coordinates["x_min"] * (width - 1))
-    y1 = round(coordinates["y_min"] * (height - 1))
-    x2 = round(coordinates["x_max"] * (width - 1))
-    y2 = round(coordinates["y_max"] * (height - 1))
-    if x2 <= x1 or y2 <= y1:
+    top_left = (round(x_min * (width - 1)), round(y_min * (height - 1)))
+    bottom_right = (round(x_max * (width - 1)), round(y_max * (height - 1)))
+    if bottom_right[0] <= top_left[0] or bottom_right[1] <= top_left[1]:
         raise OpticsError(Code.E0801, message="The visual model returned a bounding box too small for this screen.")
-    return (x1, y1), (x2, y2)
+    return top_left, bottom_right
 
 
 def locate_visual_element(
